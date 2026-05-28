@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -15,6 +16,8 @@ ACTIVITY_BONUS_ML = {
 
 QUICK_AMOUNTS = [100, 150, 200, 250, 500]
 FRUIT_EXPIRY_HOURS = 72
+MIN_DAILY_GOAL_ML = 500
+MAX_DAILY_GOAL_ML = 4000
 
 
 def now_iso() -> str:
@@ -32,7 +35,38 @@ def today_key(now: datetime | None = None) -> str:
 def calculate_daily_goal(weight_kg: float, activity_level: str) -> int:
     base = int(round(weight_kg * 35))
     target = base + ACTIVITY_BONUS_ML.get(activity_level, 250)
-    return max(1200, min(4000, target))
+    return max(1200, min(MAX_DAILY_GOAL_ML, target))
+
+
+def validate_daily_goal(amount_ml: int) -> int:
+    if amount_ml < MIN_DAILY_GOAL_ML:
+        raise ValueError(f"Daily goal should be at least {MIN_DAILY_GOAL_ML} ml.")
+    if amount_ml > MAX_DAILY_GOAL_ML:
+        raise ValueError(
+            f"Daily goal should not be above {MAX_DAILY_GOAL_ML} ml without a specific reason."
+        )
+    return amount_ml
+
+
+def reset_records_for_date(state: dict, date_key: str | None = None) -> dict:
+    key = date_key or today_key()
+    next_state = deepcopy(state)
+    next_state["hydration_records"] = [
+        record
+        for record in next_state["hydration_records"]
+        if parse_dt(record["timestamp"]).date().isoformat() != key
+    ]
+    next_state["fruit_inventory"] = [
+        fruit
+        for fruit in next_state["fruit_inventory"]
+        if parse_dt(fruit["created_at"]).date().isoformat() != key
+    ]
+    next_state["fruit_awarded_dates"] = [
+        awarded_key for awarded_key in next_state["fruit_awarded_dates"] if awarded_key != key
+    ]
+    next_state["fruit_awarded_milestones"].pop(key, None)
+    next_state["pet"]["last_message"] = "Today's water records were reset."
+    return next_state
 
 
 def default_state() -> dict:
@@ -41,6 +75,7 @@ def default_state() -> dict:
         "profile": None,
         "settings": {
             "daily_goal_ml": 2000,
+            "quick_water_ml": 250,
             "focus_minutes": 25,
             "rest_minutes": 5,
             "rest_reminder_minutes": 25,
@@ -49,6 +84,7 @@ def default_state() -> dict:
         "hydration_records": [],
         "fruit_inventory": [],
         "fruit_awarded_dates": [],
+        "fruit_awarded_milestones": {},
         "pet": {
             "kind": "dog",
             "name": "Pal",
@@ -113,6 +149,15 @@ def add_water_record(state: dict, amount_ml: int, timestamp: datetime | None = N
         raise ValueError("Water amount must be positive.")
 
     ts = (timestamp or datetime.now()).replace(microsecond=0)
+    key = today_key(ts)
+    goal = int(state["settings"]["daily_goal_ml"])
+    current_total = daily_total_ml(state, key)
+    if current_total + amount_ml > goal:
+        remaining = max(0, goal - current_total)
+        raise ValueError(
+            f"This record would exceed today's goal of {goal} ml. You can add up to {remaining} ml today."
+        )
+
     next_state = deepcopy(state)
     next_state["hydration_records"].append(
         {
@@ -123,8 +168,10 @@ def add_water_record(state: dict, amount_ml: int, timestamp: datetime | None = N
         }
     )
     next_state = expire_fruits(next_state)
+    fruit_count = len(next_state["fruit_inventory"])
     next_state = maybe_award_goal_fruit(next_state, ts)
-    next_state["pet"]["last_message"] = hydration_message(next_state, ts)
+    if len(next_state["fruit_inventory"]) == fruit_count:
+        next_state["pet"]["last_message"] = hydration_message(next_state, ts)
     return next_state
 
 
@@ -163,24 +210,39 @@ def maybe_award_goal_fruit(state: dict, timestamp: datetime | None = None) -> di
     ts = timestamp or datetime.now()
     key = today_key(ts)
     goal = int(state["settings"]["daily_goal_ml"])
-    if daily_total_ml(state, key) < goal:
+    total = daily_total_ml(state, key)
+    milestones = [25, 50, 75, 100]
+    reached = [milestone for milestone in milestones if total >= goal * milestone / 100]
+    if not reached:
         return state
-    if key in state["fruit_awarded_dates"]:
+
+    awarded = set(state.get("fruit_awarded_milestones", {}).get(key, []))
+    if key in state.get("fruit_awarded_dates", []):
+        awarded.add(100)
+    new_milestones = [milestone for milestone in reached if milestone not in awarded]
+    if not new_milestones:
         return state
 
     next_state = deepcopy(state)
     created = ts.replace(microsecond=0)
     expires = created + timedelta(hours=FRUIT_EXPIRY_HOURS)
-    next_state["fruit_inventory"].append(
-        {
-            "id": uuid4().hex,
-            "kind": "sunberry",
-            "created_at": created.isoformat(),
-            "expires_at": expires.isoformat(),
-        }
-    )
-    next_state["fruit_awarded_dates"].append(key)
-    next_state["pet"]["last_message"] = "A sunberry grew in the basket."
+    for milestone in new_milestones:
+        next_state["fruit_inventory"].append(
+            {
+                "id": uuid4().hex,
+                "kind": "sunberry",
+                "milestone": milestone,
+                "created_at": created.isoformat(),
+                "expires_at": expires.isoformat(),
+            }
+        )
+    day_awards = set(next_state["fruit_awarded_milestones"].get(key, []))
+    day_awards.update(new_milestones)
+    next_state["fruit_awarded_milestones"][key] = sorted(day_awards)
+    if 100 in day_awards and key not in next_state["fruit_awarded_dates"]:
+        next_state["fruit_awarded_dates"].append(key)
+    fruit_word = "sunberries" if len(new_milestones) > 1 else "sunberry"
+    next_state["pet"]["last_message"] = f"{len(new_milestones)} {fruit_word} grew in the basket."
     return next_state
 
 
@@ -237,26 +299,34 @@ def hydration_message(state: dict, timestamp: datetime | None = None) -> str:
 def daily_tip(state: dict, now: datetime | None = None) -> tuple[dict, str]:
     current = now or datetime.now()
     key = today_key(current)
-    if key in state["tips"]:
-        return state, state["tips"][key]
-
-    tips = [
-        "The garden feels bright today. A few small sips count.",
-        "Clouds or sun, your little plant likes steady care.",
-        "A short stretch can make the next focus block kinder.",
-        "Your pet checked the cup and found room for water.",
-        "Tiny habits grow best when they are easy to repeat.",
+    profile = state.get("profile") or {}
+    name = profile.get("nickname", "Friend")
+    openers = [
+        f"{name},",
+        "Psst,",
+        "Tiny garden note:",
+        "I checked the cup.",
+        "One friendly reminder:",
     ]
-    index = current.toordinal() % len(tips)
+    nudges = [
+        "a few small sips count.",
+        "your plant likes steady care.",
+        "a short stretch can make the next focus block kinder.",
+        "the garden feels brighter when you take care of yourself.",
+        "you do not need a perfect day, just one gentle habit.",
+        "your next sip can be small and still matter.",
+    ]
+    tip = f"{random.choice(openers)} {random.choice(nudges)}"
     next_state = deepcopy(state)
-    next_state["tips"][key] = tips[index]
-    next_state["pet"]["last_message"] = tips[index]
-    return next_state, tips[index]
+    next_state["tips"][key] = tip
+    next_state["pet"]["last_message"] = tip
+    return next_state, tip
 
 
 def weekly_summary(state: dict, now: datetime | None = None) -> str:
     current = now or datetime.now()
-    start = current.date() - timedelta(days=6)
+    start = current.date() - timedelta(days=current.weekday())
+    end = start + timedelta(days=6)
     goal = int(state["settings"]["daily_goal_ml"])
     lines = []
     completed = 0
@@ -270,9 +340,9 @@ def weekly_summary(state: dict, now: datetime | None = None) -> str:
             completed += 1
         lines.append(f"{key}: {amount} ml")
     return (
-        f"Weekly garden note\n"
+        f"Week: {start.isoformat()} to {end.isoformat()}\n"
         f"Goal days: {completed}/7\n"
-        f"Total water: {total} ml\n"
+        f"Total water: {total} ml\n\n"
         + "\n".join(lines)
     )
 
